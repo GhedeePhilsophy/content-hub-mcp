@@ -46,6 +46,12 @@ def _stderr(msg: str, **_k) -> None:
 # Canonical fields whose values generate owns — a human edit here would fight the
 # generator, so they are force-gated (edit) / rejected (add).
 MACHINE_FIELDS = {"asset_link", "est_cost", "ai_model"}
+# Identity the hub allocates, never a caller. Row ID is the label rows are addressed by
+# (returned by add, accepted by edit/get); Asset Slug is the internal filename stem and
+# is not surfaced at all — see HIDDEN_FIELDS. Neither can be supplied or changed.
+INTERNAL_FIELDS = {"row_id", "asset_slug"}
+# Fields kept out of every read payload (describe / get_rows).
+HIDDEN_FIELDS = {"asset_slug"}
 # Status is decided by a human reviewer, never by Cowork.
 STATUS_FIELD = "status"
 # The two review/approval states Cowork must never set (even when creating rows).
@@ -153,6 +159,32 @@ def _rowid_index(cal) -> dict[str, int]:
     return out
 
 
+def _slug_index(cal) -> dict[str, str]:
+    """normalized Asset Slug -> the Row ID using it, for the uniqueness check.
+
+    Two rows sharing a slug would generate to the same Drive filename and silently
+    overwrite one another, so the slug has to be as unique as the Row ID."""
+    slug_col, rid_col = cal.cols.get("asset_slug"), cal.cols["row_id"]
+    out: dict[str, str] = {}
+    if not slug_col:
+        return out
+    for r in range(2, cal.ws.max_row + 1):
+        v = cal.ws.cell(r, slug_col).value
+        key = str(v).strip().lower() if v is not None else ""
+        if key:
+            out.setdefault(key, str(cal.ws.cell(r, rid_col).value or "").strip())
+    return out
+
+
+def _row_field(cal, header_cols, row: dict, want: str) -> str:
+    """The value a new-row dict carries for canonical field ``want`` (any header spelling)."""
+    for k, v in row.items():
+        _, fld = _resolve_column(cal, header_cols, str(k))
+        if fld == want:
+            return str(v if v is not None else "").strip()
+    return ""
+
+
 def _last_used_row(cal) -> int:
     """The last worksheet row that has a Row ID (new rows append after this)."""
     rid_col = cal.cols["row_id"]
@@ -194,11 +226,16 @@ def describe(calendar_id: str, *, emit=None) -> dict:
         if header is None or not str(header).strip():
             continue
         field = field_by_col.get(c)
+        if field in HIDDEN_FIELDS:
+            continue                    # internal to the hub; not part of the API surface
         info: dict = {"header": str(header).strip(), "field": field, "column": c,
                       "editable": True}
         if field == STATUS_FIELD:
             info["editable"] = False
             info["why"] = "approval is a human-only decision — set Status in the sheet"
+        elif field in INTERNAL_FIELDS:
+            info["editable"] = False
+            info["why"] = "allocated by the content hub — address rows by it, don't set it"
         elif field in MACHINE_FIELDS:
             info["editable"] = False
             info["why"] = "written by generate — pass force=true to overwrite deliberately"
@@ -290,6 +327,10 @@ def get_rows(calendar_id: str, *, row_ids: list[str] | None = None,
             if not col:
                 errors.append(f"no column named {str(name)!r} in the calendar")
                 continue
+            if _fld in HIDDEN_FIELDS:
+                errors.append(f"{str(name)!r} is internal to the content hub and is not "
+                              "readable")
+                continue
             header = str(cal.ws.cell(1, col).value).strip()
             if (col, header) not in wanted:
                 wanted.append((col, header))
@@ -301,7 +342,8 @@ def get_rows(calendar_id: str, *, row_ids: list[str] | None = None,
         wanted = [(c, str(cal.ws.cell(1, c).value).strip())
                   for c in range(1, cal.ws.max_column + 1)
                   if cal.ws.cell(1, c).value is not None
-                  and str(cal.ws.cell(1, c).value).strip()]
+                  and str(cal.ws.cell(1, c).value).strip()
+                  and field_by_col.get(c) not in HIDDEN_FIELDS]
 
     def _allowed(values, allowed_list, what) -> set[str]:
         out = set()
@@ -413,6 +455,10 @@ def edit_rows(calendar_id: str, edits: list[dict], *, mode: str = "live",
             errors.append(f"{where}: {column!r} is written by generate; pass force=true "
                           "to overwrite it deliberately")
             continue
+        if field in INTERNAL_FIELDS:
+            errors.append(f"{where}: {column!r} is allocated by the content hub and is not "
+                          "editable — it identifies the row and the file its asset lives in")
+            continue
         r = rows.get(row_id.lower())
         if not r:
             errors.append(f"{where}: no row with Row ID {row_id!r} in the calendar")
@@ -451,12 +497,18 @@ def add_rows(calendar_id: str, rows: list[dict], *, mode: str = "live", emit=Non
     within the batch, is rejected. Rows are validated as a batch — if any row is invalid,
     nothing is written.
 
+    Each row's identity is ALLOCATED HERE, not supplied: the Row ID is the next free
+    ``<PLAT>-<NNN>`` for the row's platform and comes back in the result; the Asset Slug
+    (the internal filename stem) is derived and stored but never surfaced. Supplying
+    either is an error, so a recognised Platform is required to allocate against.
+
     Status defaults to 'Draft' (so generate will pick the row up); an explicit Status may
     only be a working state (Draft / Awaiting Asset) — an approval state is rejected. The
     machine-owned columns (Generated Asset Link / Est. Cost / AI Model) are rejected; they
     are filled by generate.
 
-    mode: 'dry-run' previews the rows without writing; 'live' appends them."""
+    mode: 'dry-run' previews the rows (with the ids they would be given) without writing;
+    'live' appends them."""
     emit = emit or _stderr
     if mode not in ("dry-run", "live"):
         raise ValueError(f"mode must be 'dry-run' or 'live', got {mode!r}")
@@ -466,36 +518,36 @@ def add_rows(calendar_id: str, rows: list[dict], *, mode: str = "live", emit=Non
 
     drive, sid, tab, cal, link = _load_live(calendar_id)
     header_cols = _header_columns(cal)
-    existing_ids = set(_rowid_index(cal))
+    taken_ids = set(_rowid_index(cal))          # grows as the batch allocates
+    taken_slugs = set(_slug_index(cal))
     start_row = _last_used_row(cal) + 1
     status_col = cal.cols.get("status")
+    rowid_col, slug_col = cal.cols.get("row_id"), cal.cols.get("asset_slug")
 
     updates: list[tuple[str, object]] = []
     planned: list[dict] = []
     errors: list[str] = []
-    seen: set[str] = set()
 
     for i, row in enumerate(rows):
         dest = start_row + len(planned)
-        # locate this row's Row ID (accept header or alias spelling)
-        row_id = ""
-        for k, v in row.items():
-            _, fld = _resolve_column(cal, header_cols, str(k))
-            if fld == "row_id":
-                row_id = str(v).strip()
-                break
         where = f"row[{i}]"
-        if not row_id:
-            errors.append(f"{where}: a Row ID is required for every new row")
+
+        # Identity is allocated here, not supplied: the Row ID is a label the hub hands
+        # out and the Asset Slug is internal, so a caller composing either could collide
+        # with a row it can't see.
+        platform = _row_field(cal, header_cols, row, "platform")
+        if rules.platform_short(platform) == "GEN":
+            errors.append(f"{where}: a recognised Platform is required to allocate a Row ID "
+                          f"— one of {PLATFORM_VALUES}, got {platform!r}")
             continue
-        key = row_id.lower()
-        if key in existing_ids:
-            errors.append(f"{where}: Row ID {row_id!r} already exists in the calendar")
-            continue
-        if key in seen:
-            errors.append(f"{where}: Row ID {row_id!r} is repeated in this batch")
-            continue
-        seen.add(key)
+        row_id = rules.next_row_id(platform, taken_ids)
+        taken_ids.add(row_id.lower())
+        slug = rules.unique_slug(
+            rules.asset_slug(row_id, platform,
+                             _row_field(cal, header_cols, row, "hook")
+                             or _row_field(cal, header_cols, row, "pillar")),
+            taken_slugs)
+        taken_slugs.add(slug.lower())
 
         row_updates: list[tuple[str, object]] = []
         row_fields: set[str] = set()
@@ -508,6 +560,11 @@ def add_rows(calendar_id: str, rows: list[dict], *, mode: str = "live", emit=Non
             if field in MACHINE_FIELDS:
                 row_error = (f"{where}: {str(k)!r} is filled by generate and can't be set "
                              "when creating a row")
+                break
+            if field in INTERNAL_FIELDS:
+                row_error = (f"{where}: {str(k)!r} is allocated by the content hub and can't "
+                             "be supplied — the Row ID is returned to you once the row is "
+                             "appended")
                 break
             if field == STATUS_FIELD:
                 if _norm(value) in _APPROVAL_STATUSES:
@@ -527,6 +584,11 @@ def add_rows(calendar_id: str, rows: list[dict], *, mode: str = "live", emit=Non
         # default new rows to Draft so generate will process them
         if status_col and STATUS_FIELD not in row_fields:
             row_updates.append((_a1(tab, status_col, dest), "Draft"))
+        # the allocated identity (the slug column is absent on a pre-slug sheet, where
+        # generate derives and writes it on the first run instead)
+        row_updates.append((_a1(tab, rowid_col, dest), row_id))
+        if slug_col:
+            row_updates.append((_a1(tab, slug_col, dest), slug))
         updates.extend(row_updates)
         planned.append({"row_id": row_id, "row": dest, "cells": len(row_updates)})
 

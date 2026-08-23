@@ -1358,13 +1358,14 @@ function applyKind(el, kind){
   el.classList.remove('st-draft','st-ok','st-await','st-review','st-other');
   el.classList.add('st-'+kind); el.dataset.status=kind;
 }
+function ridKey(v){ return String(v==null?'':v).trim().toLowerCase(); }
 function paintRow(rowId, statusStr){
-  var kind=statusKind(statusStr);
+  var want=ridKey(rowId), kind=statusKind(statusStr);
   document.querySelectorAll('.pill-edit').forEach(function(sel){
-    if(sel.dataset.rowid===rowId){ var card=sel.closest('.card'); if(card) applyKind(card,kind); }
+    if(ridKey(sel.dataset.rowid)===want){ var card=sel.closest('.card'); if(card) applyKind(card,kind); }
   });
   document.querySelectorAll('.gcell').forEach(function(g){
-    if(g.dataset.rowid===rowId) applyKind(g,kind);
+    if(ridKey(g.dataset.rowid)===want) applyKind(g,kind);
   });
 }
 function setChipCount(sel, n){ var b=document.querySelector('.chip'+sel+' b'); if(b) b.textContent=n; }
@@ -1428,9 +1429,12 @@ function onStatusChange(sel){
 }
 function applyStatusValue(rowId, statusStr){
   // Reflect a status string coming from the sheet onto the pill + card + grid tile.
-  var kind=statusKind(statusStr);
+  // Row IDs compare case-insensitively (as edit_ops and setPostStatus both do), so an id
+  // whose case was changed in the sheet after this page was built still hydrates instead
+  // of silently keeping the stale snapshot status.
+  var want=ridKey(rowId), kind=statusKind(statusStr);
   document.querySelectorAll('.pill-edit').forEach(function(sel){
-    if(sel.dataset.rowid!==rowId) return;
+    if(ridKey(sel.dataset.rowid)!==want) return;
     var has=false;
     for(var i=0;i<sel.options.length;i++){ if(sel.options[i].value===statusStr){ has=true; break; } }
     if(!has && statusStr){ var o=document.createElement('option'); o.textContent=statusStr; sel.appendChild(o); }
@@ -1438,7 +1442,7 @@ function applyStatusValue(rowId, statusStr){
     var card=sel.closest('.card'); if(card) applyKind(card, kind);
   });
   document.querySelectorAll('.gcell').forEach(function(g){
-    if(g.dataset.rowid===rowId) applyKind(g, kind);
+    if(ridKey(g.dataset.rowid)===want) applyKind(g, kind);
   });
 }
 function hydrateStatuses(){

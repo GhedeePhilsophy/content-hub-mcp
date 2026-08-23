@@ -140,16 +140,113 @@ def plan_visual(visual_type: str | None, fmt: str | None,
 PLATFORM_SHORT = {"instagram": "IG", "tiktok": "TT", "facebook": "FB"}
 
 
-def platform_short(platform: str | None, row_id: str | None = None) -> str:
-    """Short platform code for the filename stem. Prefer the Row ID's own segment
-    (e.g. 27JUL-IG-01 -> IG) since it already encodes IG/IGR/TT/FB; fall back to
-    the Platform column."""
-    if row_id:
-        parts = row_id.split("-")
-        if len(parts) >= 2 and parts[1].isalpha():
-            return parts[1].upper()
-    key = (platform or "").strip().lower().split()[0] if platform else ""
-    return PLATFORM_SHORT.get(key, "GEN")
+def platform_short(platform: str | None) -> str:
+    """Short platform code for the filename stem, read from the Platform column.
+
+    The Row ID is never parsed. It is an opaque key — its `IG-014` spelling is
+    for humans reading the sheet, while Platform is the validated column that
+    already drives the specs, so deriving the code from the ID as well would be
+    two sources of truth free to disagree.
+
+    The filename's platform segment is cosmetic in any case: the Drive existence
+    check keys on the `{RowID}_` prefix alone, so a code that resolves
+    differently than it once did never orphans an already-generated asset.
+    """
+    return PLATFORM_SHORT.get(specs.norm_platform(platform), "GEN")
+
+
+# --- Row ID allocation ------------------------------------------------------
+# A Row ID is a label the hub hands out, never something a caller composes:
+# '<PLAT>-<NNN>', a platform code plus a zero-padded per-platform counter.
+ROW_ID_DIGITS = 3
+_ROW_ID_RE = re.compile(r"^([A-Za-z]+)-(\d+)$")
+
+
+def parse_row_id(row_id: str | None) -> tuple[str, int] | None:
+    """'IG-014' -> ('IG', 14). None for anything not in the allocated form — which is
+    how a legacy id like '07-27-IG-01' stays untouched and out of the counter."""
+    m = _ROW_ID_RE.match(str(row_id or "").strip())
+    return (m.group(1).upper(), int(m.group(2))) if m else None
+
+
+def next_row_id(platform: str | None, taken) -> str:
+    """The next free Row ID for ``platform``, given every id already in the calendar.
+
+    Counts per platform and never reuses a number: it resumes above the highest
+    allocated id for that code, then steps past anything already present (a legacy id
+    that happens to collide, say). ``taken`` is matched case-insensitively.
+    """
+    code = platform_short(platform)
+    used = {str(t).strip().lower() for t in taken}
+    highest = 0
+    for rid in taken:
+        parsed = parse_row_id(rid)
+        if parsed and parsed[0] == code:
+            highest = max(highest, parsed[1])
+    n = highest + 1
+    while f"{code}-{n:0{ROW_ID_DIGITS}d}".lower() in used:
+        n += 1
+    return f"{code}-{n:0{ROW_ID_DIGITS}d}"
+
+
+# --- the Asset Slug: a row's filename stem, tracked in the sheet -----------
+# Letters, digits, '-' and '_', starting on an alphanumeric. Dots are deliberately
+# excluded: the Drive existence check looks for "{slug}." so that it matches any
+# extension, and that is only unambiguous while no slug can itself contain a dot.
+_ASSET_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+ASSET_SLUG_MAX = 120  # Drive's limit is far higher; this keeps names workable
+
+
+def asset_slug(row_id: str, platform: str | None, text: str) -> str:
+    """The default Asset Slug for a row: ``{RowID}_{PLAT}_{Headline-Slug}``.
+
+    e.g. ('IG-014', 'Instagram', 'The Universal Law of Creation')
+         -> 'IG-014_IG_Universal-Law-Creation'
+
+    Only a starting point: the slug is authored in the sheet, and once a row's asset
+    exists on Drive the stored value — not this derivation — is what identifies it. So
+    editing the headline afterwards never renames or orphans anything.
+
+    Guaranteed to satisfy ``slug_error``: the Row ID is human-authored and may hold
+    spaces or accents that are not filename-safe, so each component is cleaned and any
+    component that cleans away to nothing is dropped rather than left as a stray '_'.
+    """
+    parts = [_slug_part(row_id), platform_short(platform), slugify(text)]
+    return "_".join(p for p in parts if p)
+
+
+def unique_slug(base: str, taken) -> str:
+    """``base``, or the first free ``base-2`` / ``base-3`` … — two rows must never share
+    a slug, since they would generate to the same Drive filename and overwrite one
+    another. ``taken`` is matched case-insensitively."""
+    used = {str(t).strip().lower() for t in taken}
+    if base.lower() not in used:
+        return base
+    n = 2
+    while f"{base}-{n}".lower() in used:
+        n += 1
+    return f"{base}-{n}"
+
+
+def _slug_part(text: str) -> str:
+    """One filename-safe slug component: runs of anything else collapse to '-'."""
+    return _SLUG_RE.sub("-", str(text or "")).strip("-")
+
+
+def slug_error(slug: str | None) -> str | None:
+    """Why ``slug`` can't serve as a filename stem, or None when it's usable.
+
+    Uniqueness is NOT checked here (it needs the whole calendar); edit_ops does that.
+    """
+    s = (slug or "").strip()
+    if not s:
+        return "Asset Slug is empty"
+    if len(s) > ASSET_SLUG_MAX:
+        return f"Asset Slug is {len(s)} characters; the limit is {ASSET_SLUG_MAX}"
+    if not _ASSET_SLUG_RE.match(s):
+        return (f"Asset Slug {s!r} must start with a letter or digit and use only "
+                "letters, digits, '-' and '_' (it becomes a filename)")
+    return None
 
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9]+")

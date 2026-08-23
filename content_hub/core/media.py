@@ -182,16 +182,11 @@ def validate_asset(asset: dict) -> str | None:
 
 
 # --- naming ----------------------------------------------------------------
-def revision_numbers(asset: dict) -> list[int]:
-    """Which _vN suffixes to produce for this asset.
-
-    'revisions' (alias: 'number_of_variations') = how many; 'revision_start' = first N.
-    e.g. revisions=2 -> [1, 2]; revision_start=3, revisions=2 -> [3, 4]. Every output
-    file is named <id>_v<N>.<ext> so it matches the Drive naming convention exactly.
-    """
-    count = int(asset.get("revisions", asset.get("number_of_variations", 1)))
-    start = int(asset.get("revision_start", 1))
-    return list(range(start, start + count))
+# One asset -> one file, named <id>.<ext> with no version suffix. The generators used
+# to emit a _vN series driven by a 'revisions' key, but no workflow ever set it, so
+# every file was _v1 and the suffix was pure noise in the Drive folder. A row's asset
+# is now identified by its stem alone, which is what makes the Drive existence check an
+# exact-name match rather than a prefix scan.
 
 
 def asset_target_dir(out_dir: Path, asset: dict) -> Path:
@@ -205,14 +200,13 @@ def estimate_cost(assets: list[dict], defaults: dict | None = None) -> float:
     fill the cost cell for rows we skip (already on Drive) as well as dry-run totals."""
     defaults = defaults or DEFAULTS
     total = 0.0
-    for a in assets:
-        revs = len(revision_numbers(a))
+    for a in assets:                       # one file per asset (no _vN series)
         if a.get("type") == "video":
             model = a.get("model") or defaults["video_model"]
             price = VIDEO_PRICE_PER_SECOND.get(model, DEFAULT_VIDEO_PRICE_PER_SECOND)
-            total += price * int(a.get("duration_seconds", 6)) * revs
+            total += price * int(a.get("duration_seconds", 6))
         elif a.get("type") == "image":
-            total += image_est_cost(a) * revs
+            total += image_est_cost(a)
     return round(total, 4)
 
 
@@ -333,57 +327,52 @@ def generate_image(client, asset: dict, defaults: dict, out_dir: Path,
     moderation = asset.get("moderation") or DEFAULT_IMAGE_MODERATION
     est = image_est_cost(asset)
     target_dir = asset_target_dir(out_dir, asset)
-    results = []
-    for n in revision_numbers(asset):
-        out_path = target_dir / f"{asset['id']}_v{n}.png"
-        rel = out_path.relative_to(out_dir)
-        if mode == "dry-run":
-            emit(f"  [dry-run] image -> {rel}  (model={model}, {size}, q={quality})")
-            results.append({"file": str(out_path), "model": model, "dry_run": True,
-                            "est_cost_usd": est})
-            continue
+    out_path = target_dir / f"{asset['id']}.png"
+    rel = out_path.relative_to(out_dir)
+    if mode == "dry-run":
+        emit(f"  [dry-run] image -> {rel}  (model={model}, {size}, q={quality})")
+        return [{"file": str(out_path), "model": model, "dry_run": True,
+                 "est_cost_usd": est}]
 
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        if mode == "mock":
-            write_placeholder_png(out_path, asset.get("aspect_ratio"), f"{asset['id']}_v{n}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if mode == "mock":
+        write_placeholder_png(out_path, asset.get("aspect_ratio"), asset["id"])
+        _post_process(out_path, asset)
+        emit(f"  mock   -> {rel}")
+        return [{"file": str(out_path), "model": model, "mock": True,
+                 "est_cost_usd": est}]
+
+    # Retry rate-limit 429s and transient 5xx/connection blips with exponential
+    # backoff; only a successful generation bills, so a retried call costs nothing.
+    attempt = 0
+    while True:
+        try:
+            resp = client.images.generate(
+                model=model, prompt=prompt, size=size,
+                quality=quality, moderation=moderation, n=1)
+            # gpt-image models always return base64 (no url); guard an empty response.
+            data = getattr(resp, "data", None) or []
+            b64 = getattr(data[0], "b64_json", None) if data else None
+            if not b64:
+                raise RuntimeError(f"no image data returned for asset '{asset['id']}'")
+            _write_image_bytes(b64, out_path)   # tolerates base64 str
             _post_process(out_path, asset)
-            emit(f"  mock   -> {rel}")
-            results.append({"file": str(out_path), "model": model, "mock": True,
-                            "est_cost_usd": est})
-            continue
-
-        # Retry rate-limit 429s and transient 5xx/connection blips with exponential
-        # backoff; only a successful generation bills, so a retried call costs nothing.
-        attempt = 0
-        while True:
-            try:
-                resp = client.images.generate(
-                    model=model, prompt=prompt, size=size,
-                    quality=quality, moderation=moderation, n=1)
-                # gpt-image models always return base64 (no url); guard an empty response.
-                data = getattr(resp, "data", None) or []
-                b64 = getattr(data[0], "b64_json", None) if data else None
-                if not b64:
-                    raise RuntimeError(f"no image data returned for asset '{asset['id']}'")
-                _write_image_bytes(b64, out_path)   # tolerates base64 str
-                _post_process(out_path, asset)
-                break
-            except Exception as e:
-                if attempt < retries and is_retryable_error(e):
-                    attempt += 1
-                    wait = backoff * (2 ** (attempt - 1))
-                    emit(f"  retry  -> {out_path.name}  ({friendly_error(e)[0]}; "
-                         f"attempt {attempt}/{retries} after {wait}s)", err=True)
-                    time.sleep(wait)
-                    continue
-                raise
-        # Real billed cost from the API's usage; fall back to the estimate if absent.
-        cost = image_actual_cost(getattr(resp, "usage", None)) or est
-        emit(f"  image  -> {out_path.name}  (~${cost})" + (f"  (after {attempt} retr"
-             f"{'y' if attempt == 1 else 'ies'})" if attempt else ""))
-        results.append({"file": str(out_path), "model": model, "attempts": attempt + 1,
-                        "est_cost_usd": cost})
-    return results
+            break
+        except Exception as e:
+            if attempt < retries and is_retryable_error(e):
+                attempt += 1
+                wait = backoff * (2 ** (attempt - 1))
+                emit(f"  retry  -> {out_path.name}  ({friendly_error(e)[0]}; "
+                     f"attempt {attempt}/{retries} after {wait}s)", err=True)
+                time.sleep(wait)
+                continue
+            raise
+    # Real billed cost from the API's usage; fall back to the estimate if absent.
+    cost = image_actual_cost(getattr(resp, "usage", None)) or est
+    emit(f"  image  -> {out_path.name}  (~${cost})" + (f"  (after {attempt} retr"
+         f"{'y' if attempt == 1 else 'ies'})" if attempt else ""))
+    return [{"file": str(out_path), "model": model, "attempts": attempt + 1,
+             "est_cost_usd": cost}]
 
 
 def _submit_veo(client, types, *, model: str, prompt: str, config_kwargs: dict,
@@ -427,60 +416,55 @@ def generate_video(client, types, asset: dict, defaults: dict, out_dir: Path,
     est = round(price * duration, 3)
 
     target_dir = asset_target_dir(out_dir, asset)
-    results = []
-    for n in revision_numbers(asset):
-        out_path = target_dir / f"{asset['id']}_v{n}.mp4"
-        rel = out_path.relative_to(out_dir)
-        if mode == "dry-run":
-            emit(f"  [dry-run] video -> {rel}  (model={model}, {duration}s, ~${est})")
-            results.append({"file": str(out_path), "model": model, "dry_run": True,
-                            "est_cost_usd": est})
-            continue
+    out_path = target_dir / f"{asset['id']}.mp4"
+    rel = out_path.relative_to(out_dir)
+    if mode == "dry-run":
+        emit(f"  [dry-run] video -> {rel}  (model={model}, {duration}s, ~${est})")
+        return [{"file": str(out_path), "model": model, "dry_run": True,
+                 "est_cost_usd": est}]
 
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        if mode == "mock":
-            write_placeholder_mp4(out_path)
-            emit(f"  mock   -> {rel}  (stub .mp4, not playable)")
-            results.append({"file": str(out_path), "model": model, "mock": True,
-                            "est_cost_usd": est})
-            continue
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if mode == "mock":
+        write_placeholder_mp4(out_path)
+        emit(f"  mock   -> {rel}  (stub .mp4, not playable)")
+        return [{"file": str(out_path), "model": model, "mock": True,
+                 "est_cost_usd": est}]
 
-        # Shared config for every segment (aspect/resolution/negatives/seed must
-        # match across the base clip and its extensions).
-        common = {
-            "aspect_ratio": asset.get("aspect_ratio", "16:9"),
-            "resolution": asset.get("resolution", "720p"),
-        }
-        if asset.get("negative_prompt"):
-            common["negative_prompt"] = asset["negative_prompt"]
-        if asset.get("seed") is not None:
-            common["seed"] = asset["seed"]
+    # Shared config for every segment (aspect/resolution/negatives/seed must
+    # match across the base clip and its extensions).
+    common = {
+        "aspect_ratio": asset.get("aspect_ratio", "16:9"),
+        "resolution": asset.get("resolution", "720p"),
+    }
+    if asset.get("negative_prompt"):
+        common["negative_prompt"] = asset["negative_prompt"]
+    if asset.get("seed") is not None:
+        common["seed"] = asset["seed"]
 
-        # Base clip (<=8s), then chain ~7s extensions until we reach the target.
-        base_len = min(VEO_BASE_MAX_SECONDS, duration)
-        video, attempts = _submit_veo(
+    # Base clip (<=8s), then chain ~7s extensions until we reach the target.
+    base_len = min(VEO_BASE_MAX_SECONDS, duration)
+    video, attempts = _submit_veo(
+        client, types, model=model, prompt=asset["prompt"],
+        config_kwargs={**common, "duration_seconds": base_len}, video_input=None,
+        poll_seconds=poll_seconds, retries=retries, backoff=backoff, emit=emit,
+        label=f"{out_path.name} (base {base_len}s)")
+    current = base_len
+    while current < duration:
+        seg = min(VEO_EXTEND_SECONDS, duration - current)
+        video, a2 = _submit_veo(
             client, types, model=model, prompt=asset["prompt"],
-            config_kwargs={**common, "duration_seconds": base_len}, video_input=None,
+            config_kwargs={**common, "duration_seconds": seg}, video_input=video,
             poll_seconds=poll_seconds, retries=retries, backoff=backoff, emit=emit,
-            label=f"{out_path.name} (base {base_len}s)")
-        current = base_len
-        while current < duration:
-            seg = min(VEO_EXTEND_SECONDS, duration - current)
-            video, a2 = _submit_veo(
-                client, types, model=model, prompt=asset["prompt"],
-                config_kwargs={**common, "duration_seconds": seg}, video_input=video,
-                poll_seconds=poll_seconds, retries=retries, backoff=backoff, emit=emit,
-                label=f"{out_path.name} (extend +{seg}s -> {current + seg}s)")
-            attempts += a2
-            current += seg
+            label=f"{out_path.name} (extend +{seg}s -> {current + seg}s)")
+        attempts += a2
+        current += seg
 
-        client.files.download(file=video)
-        video.save(str(out_path))
-        est = round(price * current, 3)  # bill by seconds actually produced
-        emit(f"  video  -> {out_path.name}  (done {current}s, ~${est})")
-        results.append({"file": str(out_path), "model": model, "est_cost_usd": est,
-                        "seconds": current, "attempts": attempts + 1})
-    return results
+    client.files.download(file=video)
+    video.save(str(out_path))
+    est = round(price * current, 3)  # bill by seconds actually produced
+    emit(f"  video  -> {out_path.name}  (done {current}s, ~${est})")
+    return [{"file": str(out_path), "model": model, "est_cost_usd": est,
+             "seconds": current, "attempts": attempts + 1}]
 
 
 def run_batch(assets: list[dict], *, defaults: dict, out_dir: Path, mode: str,

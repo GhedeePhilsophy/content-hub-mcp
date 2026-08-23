@@ -152,10 +152,18 @@ function setPostStatus(sheetId, rowId, status) {
   }
   var sheet = tab.sheet, idCol = tab.idCol, stCol = tab.stCol;
 
+  // Row IDs match case-insensitively, the way content_hub's edit_ops keys rows (it indexes
+  // them by a lowercased, stripped Row ID). Matching case-sensitively here made a row
+  // unreachable from the preview whenever its id was re-cased in the sheet after the page
+  // was built — the pill would revert with "Row ID not found" while edit/get still worked.
+  // First match wins, as edit_ops' setdefault does, so a case-only duplicate (which
+  // add_rows rejects anyway) resolves to the same row on both sides.
   var want = String(rowId).trim();
+  var wantKey = want.toLowerCase();
   var ids = sheet.getRange(1, idCol + 1, sheet.getLastRow(), 1).getValues();
   for (var r = 1; r < ids.length; r++) {  // r = 0 is the header row
-    if (String(ids[r][0]).trim() === want) {
+    var rid = String(ids[r][0]).trim();
+    if (rid.toLowerCase() === wantKey) {
       var cell = sheet.getRange(r + 1, stCol + 1);  // +1: getRange is 1-based
       var oldValue = cell.getValue();
       cell.setValue(status);
@@ -168,7 +176,7 @@ function setPostStatus(sheetId, rowId, status) {
         spreadsheetUrl: ss.getUrl(),
         sheetName: sheet.getName(),
         row: r + 1,
-        rowId: want,
+        rowId: rid,   // the sheet's own spelling, which may differ in case from `want`
         oldValue: oldValue,
         newValue: cell.getValue()  // read back AFTER flush to prove the write landed
       };

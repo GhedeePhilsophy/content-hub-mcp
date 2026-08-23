@@ -423,9 +423,9 @@ _CF_COLORS = {
 
 
 def _ensure_audit_columns(sheets, sid: str, tab: str, cal, emit) -> tuple[int, int]:
-    """Make sure the sheet has 'Audit Status' + 'Audit Note' columns (migrating a legacy
-    single 'Audit Results' column into Audit Status), and install the PASS/WARN/FAIL dropdown
-    + colour rules on Audit Status once. Returns their 1-based column indices."""
+    """Make sure the sheet has 'Audit Status' + 'Audit Note' columns, and install the
+    PASS/WARN/FAIL dropdown + colour rules on Audit Status once. Returns their 1-based
+    column indices."""
     from openpyxl.utils import get_column_letter
     hdr = {}
     for c in range(1, cal.ws.max_column + 1):
@@ -440,10 +440,8 @@ def _ensure_audit_columns(sheets, sid: str, tab: str, cal, emit) -> tuple[int, i
     newly_made = False
 
     if not status_col:
-        status_col = hdr.get("audit results")  # migrate legacy single column
-        if not status_col:
-            end += 1
-            status_col = end
+        end += 1
+        status_col = end
         header_writes.append((f"'{tab}'!{get_column_letter(status_col)}1", _AUDIT_STATUS_HDR))
         newly_made = True
     if not note_col:

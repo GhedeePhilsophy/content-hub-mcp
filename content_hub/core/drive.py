@@ -123,7 +123,7 @@ class DriveClient:
     def find_by_prefix(self, prefix: str, parent_id: str) -> list[dict]:
         """Files in ``parent_id`` whose name starts with ``prefix`` (case-sensitive
         on Drive's side is not guaranteed, so we also filter locally). The Row ID
-        prefix (e.g. '27JUL-IG-01_') is the stable idempotency key."""
+        prefix (e.g. 'IG-014_') is the stable idempotency key."""
         q = (f"mimeType!='{FOLDER_MIME}' and trashed=false "
              f"and name contains '{_q_escape(prefix)}' and '{parent_id}' in parents")
         return [f for f in self._list(q) if f["name"].startswith(prefix)]

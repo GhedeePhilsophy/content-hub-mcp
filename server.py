@@ -198,7 +198,8 @@ def social_describe_calendar(calendar_id: str) -> dict:
     Per column it returns the exact header text to pass as 'column', the canonical field, and
     whether it is writable — editable=false means an edit is refused, with 'why' naming the
     guardrail (Status is human-only; Generated Asset Link / Est. Cost / AI Model need
-    force=true). Constrained columns also carry their 'allowed_values'.
+    force=true; the Row ID is allocated by the hub). Constrained columns also carry their
+    'allowed_values'. Columns the hub keeps to itself are not listed at all.
 
     Per row it returns the Row ID (pass it verbatim as 'row_id'), its worksheet row, and the
     row's date / platform / format / visual type / status / headline, plus whether an asset
@@ -230,7 +231,8 @@ def social_get_rows(calendar_id: str, row_ids: list[str] | None = None,
       statuses   e.g. ['Awaiting Asset', 'Draft'] — validated against the allowed statuses.
       platforms  e.g. ['Instagram'] — validated against the allowed platforms.
       columns    restrict the payload to these columns (header text or alias, e.g.
-                 ['Caption', 'Prompt']); Row ID is always included. Omit for all columns.
+                 ['Caption', 'Prompt']); Row ID is always included. Omit for all columns
+                 the hub exposes — internal ones are never returned.
 
     Captions and prompts are long, so results are PAGED: 'limit' defaults to 25 (max 200),
     'offset' walks the rest; 'total_matched' and 'has_more' tell you what remains. Rows come
@@ -286,9 +288,14 @@ def social_edit_calendar(calendar_id: str, edits: list[dict], mode: str = "live"
 def social_add_rows(calendar_id: str, rows: list[dict], mode: str = "live") -> dict:
     """Append NEW rows to the LIVING Google Sheet in bulk — used to seed a fresh calendar
     (or add posts later) without the download/upload round-trip. Each row is a dict of
-    column->value keyed by header name or alias, and MUST include a Row ID (the stable key);
-    a Row ID already in the sheet, or repeated within the batch, is rejected. The batch is
-    validated as a whole: if any row is invalid, nothing is written.
+    column->value keyed by header name or alias. The batch is validated as a whole: if any
+    row is invalid, nothing is written.
+
+    DO NOT SUPPLY A ROW ID — it is allocated here and RETURNED TO YOU. Each row is given
+    the next free '<PLAT>-<NNN>' for its platform (IG-014, TT-021, FB-005), so a
+    recognised Platform is required on every row. Read the Row IDs out of the result;
+    they are what social_edit_calendar / social_get_rows address rows by. The id is a
+    label with no meaning encoded in it — never parse one, and never compose one.
 
     GUARDRAILS: new rows default to Status='Draft' (so generate will pick them up); an
     explicit Status may only be a working state (Draft / Awaiting Asset) — an approval state
@@ -297,13 +304,14 @@ def social_add_rows(calendar_id: str, rows: list[dict], mode: str = "live") -> d
 
     Args:
         calendar_id: e.g. 'Q3_2026'.
-        rows: a list of row dicts, e.g.
-            {"Row ID": "IG-001", "Date": "2026-08-01", "Platform": "Instagram",
-             "Format": "Reel", "Headline": "…", "Caption": "…", "Visual Type": "AI text-to-video",
+        rows: a list of row dicts WITHOUT a Row ID, e.g.
+            {"Date": "2026-08-01", "Platform": "Instagram", "Format": "Reel",
+             "Headline": "…", "Caption": "…", "Visual Type": "AI text-to-video",
              "Prompt": "…"}.
-        mode: 'dry-run' previews the rows without writing; 'live' appends them.
+        mode: 'dry-run' previews the rows, including the Row IDs they would be given,
+            without writing; 'live' appends them.
 
-    Returns the planned/appended rows and any validation errors.
+    Returns the appended rows — each with its allocated 'row_id' — and any validation errors.
     """
     from content_hub.social import edit_ops
     return edit_ops.add_rows(calendar_id, rows, mode=mode, emit=_emit)
