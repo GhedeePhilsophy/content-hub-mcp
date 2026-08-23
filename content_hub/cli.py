@@ -52,7 +52,9 @@ def _load_json_arg(value: str):
     """Parse a JSON CLI argument that is either inline JSON or ``@path`` to a .json file
     (used by `add`/`edit` for their list-of-dicts payloads)."""
     from pathlib import Path
-    text = Path(value[1:]).read_text(encoding="utf-8") if value.startswith("@") else value
+    # utf-8-sig: tolerate the BOM a Windows editor (Notepad, PowerShell's Out-File) puts
+    # at the head of a .json file; it decodes plain UTF-8 unchanged.
+    text = Path(value[1:]).read_text(encoding="utf-8-sig") if value.startswith("@") else value
     return json.loads(text)
 
 
@@ -123,7 +125,7 @@ def _register_social(workflows) -> None:
     gr = ops.add_parser("get", help="Read rows back in full (every cell value). Filter by "
                         "Row ID / status / platform; paged. Read-only; no mode.")
     gr.add_argument("calendar_id")
-    gr.add_argument("--row-ids", help="Comma-separated Row IDs, e.g. 10-15-TT-01,10-15-IGR-01.")
+    gr.add_argument("--row-ids", help="Comma-separated Row IDs, e.g. TT-021,IG-014.")
     gr.add_argument("--statuses", help="Comma-separated statuses, e.g. 'Awaiting Asset'.")
     gr.add_argument("--platforms", help="Comma-separated platforms, e.g. Instagram,Tiktok.")
     gr.add_argument("--columns", help="Comma-separated columns to return (header or alias); "
@@ -135,10 +137,11 @@ def _register_social(workflows) -> None:
         platforms=_csv_arg(a.platforms), columns=_csv_arg(a.columns),
         limit=a.limit, offset=a.offset))
 
-    ad = ops.add_parser("add", help="Append new rows to the live sheet in bulk "
-                        "(each row is a {header: value} dict; a Row ID is required).")
+    ad = ops.add_parser("add", help="Append new rows to the live sheet in bulk (each row "
+                        "is a {header: value} dict; the Row ID is allocated and returned).")
     ad.add_argument("calendar_id")
-    ad.add_argument("rows", help="Inline JSON list of row dicts, or @path to a .json file.")
+    ad.add_argument("rows", help="Inline JSON list of row dicts (no Row ID — it is "
+                                 "allocated per row), or @path to a .json file.")
     ad.add_argument("--mode", choices=["dry-run", "live"], default="dry-run")
     ad.set_defaults(func=lambda a: social.add_rows(
         a.calendar_id, _load_json_arg(a.rows), mode=a.mode))

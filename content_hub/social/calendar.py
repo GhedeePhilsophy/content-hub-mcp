@@ -108,6 +108,10 @@ _HEADER_ALIASES = {
     "audit_note": {"audit note"},
     "slides": {"slides", "slide count", "# slides"},
     "carousel_group": {"carousel group", "group"},
+    # The filename stem this row's asset is stored under, tracked in the sheet so the
+    # Drive existence check has a key that is independent of both the Row ID and the
+    # headline. Authored with the row; see rules.asset_slug / rules.slug_error.
+    "asset_slug": {"asset slug", "slug"},
 }
 
 LINK_FONT_COLOR = "0563C1"  # Excel's default hyperlink blue
@@ -123,10 +127,10 @@ SHELL_HEADERS = [
     "Platform", "Format", "Slides", "Headline", "Caption",
     "First-comment Hashtags (IG)", "Visual Type", "Visual Direction", "Prompt",
     "AI Model", "Est. Cost (USD)", "Generated Asset Link", "Created Asset Link",
-    "Your Notes", "Audit Status", "Audit Note",
+    "Your Notes", "Audit Status", "Audit Note", "Asset Slug",
 ]
 SHELL_COL_WIDTHS = [13, 14, 6, 10, 26, 14, 16, 22, 28, 10, 30, 18, 50, 26, 26, 40, 16,
-                    30, 13, 13, 13, 12, 44]
+                    30, 13, 13, 13, 12, 44, 34]
 FROZEN_COLUMNS = 2  # Status + Row ID stay put when scrolling horizontally
 
 # Constrained columns -> their allowed values (rendered as dropdowns in the shell so a
@@ -274,6 +278,7 @@ class RowJob:
     prompt: str
     model: str
     plan: rules.VisualPlan
+    asset_slug: str = ""           # filename stem from the sheet's Asset Slug column
     assets: list[dict] = field(default_factory=list)  # core.media asset dicts
     group: str | None = None       # carousel group folder name
     existing_link: str | None = None
@@ -376,9 +381,16 @@ class Calendar:
         model_cell = str(self._get(r, "ai_model") or "").strip()
         plan = rules.plan_visual(visual_type, fmt, platform)
 
+        # The Asset Slug is the filename stem AND the Drive existence key. It is authored
+        # with the row; a row that predates the column (or that Cowork left blank) falls
+        # back to the derived default, which generate then writes back so the sheet always
+        # records the name it actually used.
+        asset_slug = str(self._get(r, "asset_slug") or "").strip() \
+            or rules.asset_slug(row_id, platform, hook or pillar)
+
         job = RowJob(row_index=r, row_id=row_id, platform=platform, pillar=pillar,
                      hook=hook, status=status, visual_type=visual_type, fmt=fmt,
-                     prompt=prompt, model=model_cell, plan=plan,
+                     prompt=prompt, model=model_cell, plan=plan, asset_slug=asset_slug,
                      existing_link=self._get(r, "asset_link"),
                      selected_link=self._cell_link(r, "selected_asset"),
                      date=self._fmt_date(self._get(r, "date")),
@@ -437,8 +449,7 @@ class Calendar:
 
     def _assets_for(self, job: RowJob) -> list[dict]:
         neg = config.DEFAULT_NEGATIVE_PROMPT
-        plat_short = rules.platform_short(job.platform, job.row_id)
-        pillar_slug = rules.slugify(job.hook or job.pillar)
+        plat_short = rules.platform_short(job.platform)
         model = job.model or (config.DEFAULT_VIDEO_MODEL if job.plan.kind == "video"
                               else config.DEFAULT_IMAGE_MODEL)
 
@@ -447,7 +458,7 @@ class Calendar:
             # when a Created Asset Link is set — from the images in that folder (filled at
             # generate time), so build slide placeholders by the Slides count.
             group = str(self._get(job.row_index, "carousel_group") or "").strip() \
-                or f"{job.row_id}_{pillar_slug}"
+                or job.asset_slug
             job.group = group
             if job.selected_link:
                 return [{"id": f"slide-{i}", "type": "image", "group": group,
@@ -467,7 +478,7 @@ class Calendar:
                 })
             return assets
 
-        stem = f"{job.row_id}_{plat_short}_{pillar_slug}"
+        stem = job.asset_slug
         asset = {"id": stem, "type": job.plan.kind, "prompt": job.prompt,
                  "negative_prompt": neg, "aspect_ratio": job.plan.aspect_ratio,
                  "model": model, "usage": f"{plat_short.lower()}-{job.plan.kind}"}
@@ -494,8 +505,8 @@ class Calendar:
 
     def write_result(self, row_index: int, link: str | None = None,
                      cost: float | str | None = None, model: str | None = None,
-                     overwrite: bool = True) -> None:
-        """Write the Generated Asset Link cell, and/or the cost + AI Model cells.
+                     slug: str | None = None, overwrite: bool = True) -> None:
+        """Write the Generated Asset Link cell, and/or the cost + AI Model + Asset Slug cells.
 
         A ``link`` that is a URL is written as a real, styled hyperlink; any other
         string (e.g. a ``Failed`` status) is written as plain text with no hyperlink
@@ -533,6 +544,14 @@ class Calendar:
             c = _col("ai_model")
             if c:
                 self.ws.cell(row_index, c).value = model
+        # Record the stem the asset was actually stored under. Normally this just
+        # re-states what the row already carried; it matters for a row whose cell was
+        # blank, where the reader derived one — writing it back pins the name so a later
+        # headline edit can't change what the existence check looks for.
+        if slug is not None:
+            c = _col("asset_slug")
+            if c:
+                self.ws.cell(row_index, c).value = slug
 
     NOTE_MARKER = "[auto]"
 

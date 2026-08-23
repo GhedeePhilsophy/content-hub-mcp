@@ -11,7 +11,7 @@ in place. The tools:
 | Tool | What it does |
 |---|---|
 | `social_create_calendar` | Start a new calendar: create the Drive folder tree (folder named by the Calendar ID) + an empty, styled living-sheet shell in `00_Calendar & Docs`. Cowork fills it in with `social_add_rows` — no local file. |
-| `social_add_rows` | Append **new** rows to the live sheet in bulk (this is how you seed a fresh calendar). Each row is keyed by header name and must carry a Row ID; new rows default to Status `Draft`, and an approval status can't be set. |
+| `social_add_rows` | Append **new** rows to the live sheet in bulk (this is how you seed a fresh calendar). Each row is keyed by header name; the **Row ID is allocated by the hub and returned**, not supplied. New rows default to Status `Draft`, and an approval status can't be set. |
 | `social_edit_calendar` | Edit cells of **existing** rows in the live sheet in place. Edits name a row by **Row ID** and a column by header name; only the named cells are written. Status is not editable (human-only approval); the machine-owned columns are `force`-gated. |
 | `social_describe_calendar` | Report the live sheet's shape — its columns (exact header text, which are editable and why not, allowed values) and its rows (Row ID, status, platform, …). Read-only, no `mode`; call it before `edit`/`add` when the column names or Row IDs aren't certain. |
 | `social_get_rows` | Read rows back in **full** — every cell value, filtered by Row ID / status / platform and paged (`limit` 25, max 200). Read-only, no `mode`; use it to read a post's real current copy before rewriting it. |
@@ -65,15 +65,54 @@ film is uploaded. Kind + aspect ratio are **derived from Visual Type**:
 
 | Visual Type | Format | Kind | Aspect | Files |
 |---|---|---|---|---|
-| AI text-to-carousel | `Carousel` | carousel | 4:5 | N slides (`slide-1..N_v1.png` in a group folder) |
-| AI text-to-video | `Reel` | video | 9:16 | 1 (`{RowID}_{Plat}_{Slug}_v1.mp4`) |
-| AI text-to-video | `Post` | video | 16:9 | 1 (`{RowID}_{Plat}_{Slug}_v1.mp4`) |
-| AI text-to-image | `Post` | image | 1:1 | 1 (`{RowID}_{Plat}_{Slug}_v1.png`) |
+| AI text-to-carousel | `Carousel` | carousel | 4:5 | N slides (`slide-1..N.png` in a `{Asset Slug}` folder) |
+| AI text-to-video | `Reel` | video | 9:16 | 1 (`{Asset Slug}.mp4`) |
+| AI text-to-video | `Post` | video | 16:9 | 1 (`{Asset Slug}.mp4`) |
+| AI text-to-image | `Post` | image | 1:1 | 1 (`{Asset Slug}.png`) |
 | Recorded video of Wiah | `Reel` | video (copied) | 9:16 | 1 in `01_Wiah Videos`, from the Created Asset only |
 
 (`AI text-to-image` + Format `Carousel` is still accepted as a carousel for backward
-compatibility.) The Row ID is the stable key: the Drive existence check matches on the
-`{RowID}_` prefix, so editing a headline never orphans an already-generated file.
+compatibility.) There is **no `_v1` suffix** — one asset, one file, named for the slug.
+
+**`Asset Slug` is the asset's identity.** It holds the filename stem the row's asset is
+stored under, and it is what the Drive existence check matches on: a file named exactly
+`{Asset Slug}.{ext}` (or, for a carousel, a folder named exactly `{Asset Slug}`) means the
+row is already generated and is skipped. Because the name is *tracked in the sheet* rather
+than derived at run time, editing a headline — or a Row ID — never orphans an
+already-generated file.
+
+**It is entirely internal.** `social_add_rows` derives it, `generate` writes it back when
+a row hasn't got one yet, and no tool ever accepts it or returns it: `describe` omits the
+column, `get_rows` never includes it (asking for it by name is an error), and `edit`
+refuses to change it. Callers work in Row IDs; the slug is how the hub finds the bytes.
+
+Its form is `{RowID}_{PLAT}_{Headline-Slug}` — e.g. `IG-014_IG_Universal-Law-Creation`,
+with a `-2` suffix on the rare collision — built from letters, digits, `-` and `_` only,
+starting on an alphanumeric. Dots are excluded so `{slug}.` identifies the file whatever
+its extension.
+
+Deleting the Drive file (or a carousel's folder) is still how you request a regeneration.
+
+**Row IDs are allocated, never authored.** `social_add_rows` assigns each new row the next
+free id for its platform and hands it back in the result — that is where callers learn a
+row's id, and it is what `edit` / `get_rows` address rows by afterwards. Supplying one is
+an error, and so is editing one. A recognised `Platform` is therefore required on every
+new row, since the id is allocated against it.
+
+**Row ID form:** `<PLAT>-<NNN>` — a platform code (`IG` / `FB` / `TT`) plus a
+zero-padded per-platform counter, e.g. `IG-014`, `TT-021`, `FB-005`. Numbers are simply
+the next free one for that platform and are never reused. **Nothing about *when* a post
+runs belongs in its ID** — the date lives in the `Date` column, where it can be changed
+freely; an ID that encodes the date goes stale the moment a post is rescheduled, and
+renaming it to match orphans the asset on Drive. For the same reason there is no separate
+Reel code: `Format` (`Post` / `Reel` / `Carousel`) already owns that distinction and is
+what drives the aspect ratio, so a post that becomes a Reel keeps its ID.
+
+The convention is for humans reading the sheet — **no code parses a Row ID**. It is an
+opaque key: uniqueness is all that is required of it, and the filename's platform segment
+comes from the `Platform` column, the validated one that already drives the specs. So the
+date-first IDs in older calendars (`27JUL-IG-01`) keep working as keys without any special
+handling; leave those rows as they are rather than renaming them.
 
 **Carousel prompts:** the Prompt cell holds one prompt per slide, each marked
 `Slide N:` (a dash `—`/`-` is also accepted) — each is generated as its own slide:
@@ -155,7 +194,8 @@ After that every headless run (server, `mock`, `live`) reuses `token.json`.
 python -m content_hub.cli social create Q3_2026
 
 # 1. Seed the living Google Sheet by appending rows directly (bulk). rows.json is a
-#    JSON list of {header: value} dicts, each with a Row ID; dry-run previews first:
+#    JSON list of {header: value} dicts with NO Row ID — each row is allocated one and
+#    the ids come back in the result. dry-run previews the ids first:
 python -m content_hub.cli social add Q3_2026 @rows.json --mode dry-run
 python -m content_hub.cli social add Q3_2026 @rows.json --mode live
 
@@ -195,7 +235,8 @@ API `generate` uses, so only the cells named are touched (concurrent human edits
   validated as a whole — if any edit is invalid, **nothing** is written and the errors
   come back, so the sheet is never left half-edited.
 - **`social_add_rows`** — append new rows in bulk to seed a calendar. Each row is a
-  `{header: value}` dict and must carry a Row ID; rows land after the last used row.
+  `{header: value}` dict with **no Row ID** — one is allocated per row from its Platform
+  and returned to you; rows land after the last used row.
 - **`social_describe_calendar`** — look before you write. Reports the sheet's **columns**
   (the exact header text to pass as `column`, whether each is editable and why not, and
   the `allowed_values` of the constrained ones) and its **rows** (Row ID, date, platform,

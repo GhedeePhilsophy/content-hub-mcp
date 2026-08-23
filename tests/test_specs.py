@@ -117,6 +117,32 @@ def test_recorded_video_unchanged():
     assert plan.recorded and not plan.generate and plan.aspect_ratio == "9:16"
 
 
+# --- platform_short: Platform column -> filename platform segment ----------
+@pytest.mark.parametrize("platform,expected", [
+    ("Instagram", "IG"),
+    ("Facebook", "FB"),
+    ("Tiktok", "TT"),
+    ("instagram", "IG"),   # the column is the single source of truth, however spelled
+    ("  facebook ", "FB"),
+    ("tik tok", "TT"),
+])
+def test_platform_short_reads_the_platform_column(platform, expected):
+    assert rules.platform_short(platform) == expected
+
+
+def test_platform_short_defaults_to_gen_and_never_raises():
+    assert rules.platform_short(None) == "GEN"
+    assert rules.platform_short("") == "GEN"
+    assert rules.platform_short("   ") == "GEN"
+    assert rules.platform_short("Threads") == "GEN"
+
+
+@given(platform=PLATFORM_STRATEGY)
+def test_platform_short_is_always_a_known_code(platform):
+    """Whatever reaches the filename is one of the four codes — never arbitrary text."""
+    assert rules.platform_short(platform) in {"IG", "TT", "FB", "GEN"}
+
+
 def test_caption_specs_present_for_each_platform():
     assert specs.caption_spec("Instagram").caption_max == 2200
     assert specs.caption_spec("Instagram").hashtag_max == 30

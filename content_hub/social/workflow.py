@@ -96,19 +96,18 @@ def _use_selected_asset(drive, job, out_dir: Path, emit) -> dict:
     for asset in job.assets:
         target_dir = media.asset_target_dir(out_dir, asset)
         ext = ".mp4" if asset.get("type") == "video" else ".png"  # match the model's output name
-        for n in media.revision_numbers(asset):
-            out_path = target_dir / f"{asset['id']}_v{n}{ext}"
-            try:
-                _fetch_selected(drive, job.selected_link, out_path)
-                emit(f"  select -> {out_path.name}  (copied from Selected Asset Link)")
-                receipt["outputs"].append({"file": str(out_path), "model": "selected-asset",
-                                           "est_cost_usd": 0.0})
-            except Exception as e:
-                short, _ = media.friendly_error(e)
-                receipt["errors"].append({"id": asset.get("id"), "error": str(e),
-                                          "reason": f"selected asset unavailable: {short}"})
-                emit(f"  FAILED -> {asset.get('id')}: selected asset unavailable ({short})",
-                     err=True)
+        out_path = target_dir / f"{asset['id']}{ext}"
+        try:
+            _fetch_selected(drive, job.selected_link, out_path)
+            emit(f"  select -> {out_path.name}  (copied from Selected Asset Link)")
+            receipt["outputs"].append({"file": str(out_path), "model": "selected-asset",
+                                       "est_cost_usd": 0.0})
+        except Exception as e:
+            short, _ = media.friendly_error(e)
+            receipt["errors"].append({"id": asset.get("id"), "error": str(e),
+                                      "reason": f"selected asset unavailable: {short}"})
+            emit(f"  FAILED -> {asset.get('id')}: selected asset unavailable ({short})",
+                 err=True)
     return receipt
 
 
@@ -146,7 +145,7 @@ def _copy_selected_carousel(drive, parent: str, job, out_dir: Path, emit):
             f"says {n} — remove the stale slide files, then re-run")
     updated = skipped = 0
     for asset, src in zip(job.assets, imgs):
-        name = f"{asset['id']}_v1.png"
+        name = f"{asset['id']}.png"
         cur = dest_by_name.get(name)
         if cur and src.get("md5Checksum") and cur.get("md5Checksum") == src["md5Checksum"]:
             skipped += 1
@@ -201,20 +200,28 @@ def _kind_parent(drive, base_folder: str, job) -> str:
 
 
 def _already_on_drive(drive, parent: str, job) -> str | None:
-    """Existing Drive link if this row's asset is already there, else None. Keyed on
-    the stable Row ID prefix (``{row_id}_``), NOT the hook-derived slug — so editing a
-    caption never orphans an already-generated file. A carousel counts as present when
-    a group subfolder named ``{row_id}_...`` exists and holds at least one file."""
+    """Existing Drive link if this row's asset is already there, else None.
+
+    Keyed on the row's **Asset Slug** — the filename stem tracked in the sheet — so the
+    key is independent of both the Row ID and the hook-derived name: editing a caption,
+    a headline or an id never orphans an already-generated file.
+
+    The match is by name, not by prefix scan: a generated file is exactly
+    ``{slug}.{ext}``, so ``{slug}.`` identifies it whatever the extension while being
+    unambiguous (a slug can't contain a dot — see rules.slug_error). A carousel counts
+    as present when a group folder named exactly ``{slug}`` holds at least one file."""
+    slug = (job.asset_slug or "").strip()
+    if not slug:
+        return None
     if job.plan.kind == "carousel":
         for child in drive.list_children(parent):
-            if (child.get("mimeType") == FOLDER_MIME
-                    and child["name"].startswith(f"{job.row_id}_")):
+            if child.get("mimeType") == FOLDER_MIME and child["name"] == (job.group or slug):
                 has_file = any(f.get("mimeType") != FOLDER_MIME
                                for f in drive.list_children(child["id"]))
                 if has_file:
                     return drive.get_link(child["id"])
         return None
-    hits = drive.find_by_prefix(f"{job.row_id}_", parent)
+    hits = drive.find_by_prefix(f"{slug}.", parent)
     return hits[0].get("webViewLink") if hits else None
 
 
@@ -259,7 +266,8 @@ def _selected_asset_changed(drive, parent: str, job) -> bool:
     sel = _selected_source_md5(drive, job.selected_link, ext)
     if sel is None:
         return True
-    hits = drive.find_by_prefix(f"{job.row_id}_", parent)
+    slug = (job.asset_slug or "").strip()
+    hits = drive.find_by_prefix(f"{slug}.", parent) if slug else []
     if not hits:
         return True
     return _drive_md5(drive, hits[0]["id"]) != sel
@@ -280,8 +288,10 @@ class _SheetWriter:
         c = self.cal.cols.get(field)
         return f"'{self.tab}'!{get_column_letter(c)}{row}" if c else None
 
-    def write_result(self, row_index, link=None, cost=None, model=None, overwrite=True):
-        for field, val in (("asset_link", link), ("est_cost", cost), ("ai_model", model)):
+    def write_result(self, row_index, link=None, cost=None, model=None, slug=None,
+                     overwrite=True):
+        for field, val in (("asset_link", link), ("est_cost", cost), ("ai_model", model),
+                           ("asset_slug", slug)):
             if val is None:
                 continue
             # non-live rehearsal: only fill a blank cell, never clobber a real value
@@ -433,7 +443,7 @@ def generate_media(calendar_id: str, mode: str = "dry-run", *,
             action = "generated" if updated else "skipped-existing"
             result["generated" if updated else "skipped_existing"] += 1
             writer.write_result(job.row_index, link=link, cost=0.0, overwrite=overwrite,
-                                model="selected-asset")
+                                model="selected-asset", slug=job.asset_slug)
             writer.write_note(job.row_index, "")
             result["rows"].append({"row_id": job.row_id, "kind": "carousel", "action": action,
                                    "link": link, "cost_usd": 0.0,
@@ -454,7 +464,8 @@ def generate_media(calendar_id: str, mode: str = "dry-run", *,
             result["rows"].append({"row_id": job.row_id, "kind": job.plan.kind,
                                    "action": "skipped-existing", "link": existing,
                                    "cost_usd": est})
-            writer.write_result(job.row_index, link=existing, cost=est, overwrite=overwrite)
+            writer.write_result(job.row_index, link=existing, cost=est, overwrite=overwrite,
+                                slug=job.asset_slug)
             writer.write_note(job.row_index, "")  # clear any stale failure note
             continue
 
@@ -494,7 +505,8 @@ def generate_media(calendar_id: str, mode: str = "dry-run", *,
 
         cost = round(sum(o.get("est_cost_usd", 0) for o in outputs), 4)
         writer.write_result(job.row_index, link=link, cost=cost, overwrite=overwrite,
-                            model=outputs[0].get("model"))  # actual model (reflects override)
+                            model=outputs[0].get("model"),  # actual model (reflects override)
+                            slug=job.asset_slug)
         writer.write_note(job.row_index, "")
         result["generated"] += 1
         result["estimated_cost_usd"] = round(result["estimated_cost_usd"] + cost, 4)
