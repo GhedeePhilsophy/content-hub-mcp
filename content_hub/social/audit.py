@@ -422,36 +422,35 @@ _CF_COLORS = {
 }
 
 
-def _ensure_audit_columns(sheets, sid: str, tab: str, cal, emit) -> tuple[int, int]:
-    """Make sure the sheet has 'Audit Status' + 'Audit Note' columns, and install the
-    PASS/WARN/FAIL dropdown + colour rules on Audit Status once. Returns their 1-based
-    column indices."""
-    from openpyxl.utils import get_column_letter
+def _audit_columns(cal) -> tuple[int, int]:
+    """The 1-based indices of the 'Audit Status' and 'Audit Note' columns.
+
+    Both must already exist. They are part of the calendar template (SHELL_HEADERS), so a
+    sheet without them is malformed rather than merely un-audited — most likely a renamed
+    header or the wrong tab — and quietly appending a column would paper over that and
+    leave the real one behind, still holding stale verdicts.
+
+    Pure: reads the header row only, so a live run can validate its write target before
+    spending a download pass on the assets.
+    """
     hdr = {}
     for c in range(1, cal.ws.max_column + 1):
         v = cal.ws.cell(1, c).value
         if v:
             hdr[" ".join(str(v).strip().lower().split())] = c
 
-    status_col = hdr.get("audit status")
-    note_col = hdr.get("audit note")
-    end = max([*hdr.values(), cal.ws.max_column]) if hdr else cal.ws.max_column
-    header_writes: list[tuple[str, object]] = []
-    newly_made = False
+    missing = [h for h in (_AUDIT_STATUS_HDR, _AUDIT_NOTE_HDR) if h.lower() not in hdr]
+    if missing:
+        raise ValueError(
+            f"the calendar has no {' or '.join(repr(m) for m in missing)} column, which a "
+            "live audit writes its verdicts to. Those columns are part of the calendar "
+            "template — restore them on the sheet (check for a renamed header) and re-run.")
+    return hdr[_AUDIT_STATUS_HDR.lower()], hdr[_AUDIT_NOTE_HDR.lower()]
 
-    if not status_col:
-        end += 1
-        status_col = end
-        header_writes.append((f"'{tab}'!{get_column_letter(status_col)}1", _AUDIT_STATUS_HDR))
-        newly_made = True
-    if not note_col:
-        end += 1
-        note_col = end
-        header_writes.append((f"'{tab}'!{get_column_letter(note_col)}1", _AUDIT_NOTE_HDR))
 
-    if header_writes:
-        sheets.batch_update(sid, header_writes)  # writing headers also expands the grid
-
+def _install_audit_formatting(sheets, sid: str, tab: str, status_col: int) -> None:
+    """Install the PASS/WARN/FAIL dropdown on Audit Status, plus its colour rules the first
+    time (a re-run finds the rules already there and adds only the validation)."""
     meta = sheets.sheet_meta(sid, tab.lower() if "calendar" in tab.lower() else tab)
     sheet_id = meta["sheetId"]
     col0 = status_col - 1
@@ -479,9 +478,6 @@ def _ensure_audit_columns(sheets, sid: str, tab: str, cal, emit) -> tuple[int, i
                 },
             }}})
     sheets.apply_requests(sid, requests)
-    if newly_made:
-        emit(f"audit: set up '{_AUDIT_STATUS_HDR}' (dropdown + colours) and '{_AUDIT_NOTE_HDR}'")
-    return status_col, note_col
 
 
 # --- orchestration ---------------------------------------------------------
@@ -501,6 +497,9 @@ def audit_calendar(calendar_id: str, *, mode: str = "dry-run",
 
     from . import edit_ops
     drive, sid, tab, cal, sheet_link = edit_ops._load_live(calendar_id)
+    # Validate the write target up front: finding a malformed calendar only after the
+    # whole download pass would throw the run away for a fault visible in the header row.
+    status_col, note_col = _audit_columns(cal) if write else (0, 0)
 
     rows: list[RowAudit] = []
     md5_sink: list = []
@@ -567,7 +566,7 @@ def audit_calendar(calendar_id: str, *, mode: str = "dry-run",
 
     updated = 0
     if write:
-        status_col, note_col = _ensure_audit_columns(sheets_client(), sid, tab, cal, emit)
+        _install_audit_formatting(sheets_client(), sid, tab, status_col)
         from openpyxl.utils import get_column_letter
         writebacks: list[tuple[str, object]] = []
         for r in rows:

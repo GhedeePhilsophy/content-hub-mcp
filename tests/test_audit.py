@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import pytest
 from hypothesis import given, strategies as st
 
 from content_hub.social import audit, specs
@@ -275,3 +276,61 @@ def test_na_row_has_blank_status():
     r.finalize()
     assert r.overall == "NA"
     assert r.status_word() == "" and r.note_text() == ""
+
+
+# --- write-target resolution -----------------------------------------------
+class _Cell:
+    def __init__(self, value):
+        self.value = value
+
+
+class _Sheet:
+    """The header row of a calendar, as the audit's column resolver sees it."""
+
+    def __init__(self, headers):
+        self._headers = list(headers)
+        self.max_column = len(self._headers)
+
+    def cell(self, row, col):
+        assert row == 1, "the resolver only reads the header row"
+        return _Cell(self._headers[col - 1])
+
+
+class _Cal:
+    def __init__(self, headers):
+        self.ws = _Sheet(headers)
+
+
+_FULL = ["Status", "Row ID", "Platform", "Audit Status", "Audit Note", "Asset Slug"]
+
+
+def test_audit_columns_resolves_both():
+    assert audit._audit_columns(_Cal(_FULL)) == (4, 5)
+
+
+def test_audit_columns_ignores_header_case_and_padding():
+    assert audit._audit_columns(_Cal(["Row ID", "  audit   STATUS ", "AUDIT note"])) == (2, 3)
+
+
+def test_audit_columns_tolerates_trailing_blank_columns():
+    """A sheet's grid is normally wider than its headers; that is not a fault."""
+    assert audit._audit_columns(_Cal(_FULL + [None, None, ""])) == (4, 5)
+
+
+@pytest.mark.parametrize("headers,named", [
+    (["Status", "Row ID", "Audit Note"], "Audit Status"),
+    (["Status", "Row ID", "Audit Status"], "Audit Note"),
+    (["Status", "Row ID"], "Audit Status"),
+])
+def test_missing_audit_column_is_an_error_naming_it(headers, named):
+    """A template column that isn't there is a malformed calendar, not something to
+    silently append — the message has to say which one is missing."""
+    with pytest.raises(ValueError, match=named):
+        audit._audit_columns(_Cal(headers))
+
+
+def test_missing_audit_column_never_appends():
+    """The resolver is pure: no sheet id, no client, nothing it could write with."""
+    import inspect
+    params = set(inspect.signature(audit._audit_columns).parameters)
+    assert params == {"cal"}
